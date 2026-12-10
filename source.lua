@@ -29,19 +29,17 @@ local C = {
 	chamsOutline = false,
 	chamsFill = 0.35,
 	chamsWalls = true,
-	silent = false,
-	autofire = false,
-	wallbang = false,
 	teamCheck = false,
 	range = 400,
-	minGap = 1.05,
-	lead = 0.06,
-	inputFire = false,
-	tapFire = false,
-	tapPause = 0.32,
+	aimbot = false,
+	aimFov = 120,
+	aimSmooth = 0.35,
+	aimPart = "Head",
+	aimHoldKey = "MouseButton2",
+	fovCircle = true,
 }
 
-local state = { loaded = true, fps = 0, lastWeaponId = "Classic", lastSeq = 0, lastShotAt = 0 }
+local state = { loaded = true, fps = 0 }
 
 local function safeCall(fn, ...)
 	local ok, res = pcall(fn, ...)
@@ -166,48 +164,19 @@ local function healthInfo(char, hum)
 	return hp, shield, cap
 end
 
-local remotes = ReplicatedStorage:WaitForChild("Remotes", 20)
-local fireRemote = remotes and remotes:WaitForChild("Fire", 20)
+local Aim = { current = nil, head = nil, stamp = 0, ok = false }
+local aimHeld = false
 
-local weaponInfo = {}
-do
-	local shared = ReplicatedStorage:FindFirstChild("Shared")
-	local mod = shared and shared:FindFirstChild("Config") and shared.Config:FindFirstChild("WeaponConfig")
-	if mod then
-		local ok, res = pcall(require, mod)
-		if ok and res then
-			for _, id in ipairs(res.ids()) do
-				local entry = res.get(id)
-				if entry then
-					weaponInfo[id] = { rate = res.maxFireRate(entry), mag = entry.magazine or 30, reload = entry.reloadTime or 2 }
-				end
-			end
-		end
+local function keyMatches(input, keyName)
+	if keyName == "" then return true end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 and keyName == "MouseButton1" then return true end
+	if input.UserInputType == Enum.UserInputType.MouseButton2 and keyName == "MouseButton2" then return true end
+	if input.UserInputType == Enum.UserInputType.MouseButton3 and keyName == "MouseButton3" then return true end
+	if input.UserInputType == Enum.UserInputType.Keyboard then
+		return input.KeyCode.Name == keyName
 	end
+	return false
 end
-
-local function weaponStats(id) return id and weaponInfo[id] or nil end
-
-local function fireRateFor(id)
-	local w = weaponStats(id)
-	if w and type(w.rate) == "number" and w.rate > 0 then return w.rate end
-	return 8
-end
-
-local function equippedWeaponId()
-	local ch = cache.localChar
-	local id = ch and ch:GetAttribute("EquippedWeaponId")
-	if type(id) == "string" and id ~= "" then
-		state.lastWeaponId = id
-		return id
-	end
-	return state.lastWeaponId
-end
-
-local Aim = { current = nil, dir = nil, head = nil, stamp = 0, ok = false }
-local stats = { seen = 0, rewrote = 0, targets = 0 }
-local hookMode = "off"
-local hooked = false
 local function visible(origin, target, char)
 	local params = cache.rayParams
 	params.FilterDescendantsInstances = cache.rayFilter
@@ -221,11 +190,7 @@ local function acquire()
 	updateRayFilter()
 	local origin = (cache.localHead and cache.localHead.Position) or camera.CFrame.Position
 	local look = camera.CFrame.LookVector
-	local ping = safeCall(function() return LP:GetNetworkPing() end) or 0
-	local leadTime = C.lead + ping
 	local all = collectTargets()
-	stats.targets = cache.targetCount
-
 	local candidates = {}
 	for _, t in ipairs(all) do
 		if not (C.teamCheck and isTeammate(t.pl, t.char)) then
@@ -233,209 +198,92 @@ local function acquire()
 			if head then
 				local hrp = t.char:FindFirstChild("HumanoidRootPart")
 				local vel = hrp and hrp.AssemblyLinearVelocity or Vector3.zero
-				local predicted = head + vel * leadTime
+				local predicted = head + vel * 0.06
 				local toHead = predicted - origin
 				local dist = toHead.Magnitude
 				if dist > 0.5 and dist <= C.range then
 					local dot = look:Dot(toHead.Unit)
 					local distScore = (1 - math.clamp(dist / C.range, 0, 1)) * 2
 					candidates[#candidates + 1] = {
-						t = t, char = t.char, hum = t.hum,
-						head = predicted, realHead = head, dist = dist,
-						dot = dot, score = dot + distScore,
+						char = t.char, hum = t.hum,
+						head = predicted, dist = dist,
+						score = dot + distScore,
 					}
 				end
 			end
 		end
 	end
-
 	table.sort(candidates, function(a, b) return a.score > b.score end)
-
 	local best = nil
 	local limit = math.min(#candidates, 6)
 	for i = 1, limit do
 		local c = candidates[i]
-		local open = C.wallbang or visible(origin, c.head, c.char)
-		if open then
+		if visible(origin, c.head, c.char) then
 			best = c
-			best.open = true
 			break
 		end
 	end
-	if not best and C.wallbang and #candidates > 0 then
-		best = candidates[1]
-		best.open = true
-	end
-
 	if best then
-		Aim.dir = (best.head - origin).Unit
 		Aim.head = best.head
 		Aim.ok = true
 	else
-		Aim.dir = nil
 		Aim.ok = false
 	end
 	Aim.current = best
 	Aim.stamp = os.clock()
 	return best
 end
-local function rewrite(payload)
-	if type(payload) ~= "table" then return end
-	if payload.weaponId then
-		state.lastWeaponId = payload.weaponId
-		state.lastSeq = tonumber(payload.seq) or state.lastSeq
-	end
-	stats.seen = stats.seen + 1
-	if C.silent and Aim.ok and Aim.dir and (os.clock() - Aim.stamp) < 0.2 then
-		payload.aimDir = Aim.dir
-		stats.rewrote = stats.rewrote + 1
-	end
-end
+local hasDrawing = type(Drawing) == "table" or type(Drawing) == "userdata"
 
-local function installHook()
-	if hooked or not fireRemote then return end
-	local newClosure = newcclosure or function(f) return f end
-	local installed = {}
+local fovCircle
 
-	if hookfunction then
-		local method
-		if not pcall(function() method = Instance.new("RemoteEvent").FireServer end) or type(method) ~= "function" then
-			method = nil
-			pcall(function() method = fireRemote.FireServer end)
-		end
-		if type(method) == "function" then
-			local original
-			local forwardBroken = false
-			local ok = pcall(function()
-				original = hookfunction(method, newClosure(function(self, payload, ...)
-					if state.loaded then pcall(rewrite, payload) end
-					if forwardBroken then return original(self, payload, ...) end
-					local okCall, err = pcall(original, self, payload, ...)
-					if not okCall then
-						forwardBroken = true
-						warn("[xdayoungx] fire forward failed: " .. tostring(err))
-					end
-				end))
-			end)
-			if ok and original then installed[#installed + 1] = "hook" end
-		end
-	end
-
-	if hookmetamethod and getnamecallmethod then
-		local old
-		local ok = pcall(function()
-			old = hookmetamethod(fireRemote, "__namecall", newClosure(function(self, ...)
-				if state.loaded and getnamecallmethod() == "FireServer" and self == fireRemote then
-					local payload = ...
-					if type(payload) == "table" then pcall(rewrite, payload) end
-				end
-				return old(self, ...)
-			end))
-		end)
-		if ok and old then installed[#installed + 1] = "namecall" end
-	end
-
-	hooked = #installed > 0
-	hookMode = (#installed > 0) and table.concat(installed, "+") or "off"
-	return hookMode
-end
-local accum = 0
-
-local function sendShot()
-	local target = Aim.current or acquire()
-	if not target or not fireRemote or not camera then return end
-	local id = equippedWeaponId()
-	if next(weaponInfo) and not weaponInfo[id] then return end
-	local now = os.clock()
-	local gap = 1 / math.max(fireRateFor(id), 1) * C.minGap
-	if now - state.lastShotAt < gap then return end
-	state.lastShotAt = now
-	state.lastSeq = state.lastSeq + 1
-	local payload = {
-		weaponId = id,
-		origin = camera.CFrame.Position,
-		aimDir = Aim.dir,
-		shotTime = workspace:GetServerTimeNow(),
-		seq = state.lastSeq,
-		aiming = true, moveSpeed = 0, renderHints = 0,
-	}
-	pcall(function() fireRemote:FireServer(payload) end)
-end
-
-local function hasInputFire()
-	return (mouse1click ~= nil) or (mouse1press ~= nil and mouse1release ~= nil)
-end
-
-local function clickFire()
-	if mouse1click then
-		local ok = pcall(mouse1click)
-		if ok then return true end
-	end
-	if mouse1press and mouse1release then
-		local ok = pcall(mouse1press)
-		task.wait(0.01)
-		pcall(mouse1release)
-		return ok ~= false
-	end
-	return false
-end
-
-local function sendReload()
-	local vim = safeCall(function() return game:GetService("VirtualInputManager") end)
-	if vim then
-		pcall(function()
-			vim:SendKeyEvent(true, Enum.KeyCode.R, false, game)
-			task.wait(0.03)
-			vim:SendKeyEvent(false, Enum.KeyCode.R, false, game)
-		end)
-		return true
-	end
-	if keypress then pcall(keypress, Enum.KeyCode.R) return true end
-	return false
-end
-
-local ammo = { id = nil, left = 0, reloadingUntil = 0 }
-
-local function syncAmmo(id)
-	local w = weaponStats(id)
-	if not w then return end
-	if ammo.id ~= id then
-		ammo.id = id
-		ammo.left = w.mag
-		ammo.reloadingUntil = 0
-	end
-end
-
-local function autofireStep(dt)
-	if not (C.silent and C.autofire) then accum = 0 return end
-	local target = Aim.current
-	if not target or not target.open then accum = 0 return end
-	local id = equippedWeaponId()
-	syncAmmo(id)
-	local w = weaponStats(id)
-	local rate = fireRateFor(id)
-	if w and ammo.left <= 0 then
-		if os.clock() >= ammo.reloadingUntil then
-			ammo.reloadingUntil = os.clock() + (w.reload or 2)
-			ammo.left = w.mag
-			sendReload()
-		end
+local function drawFovCircle()
+	if not hasDrawing or not camera then
+		if fovCircle then fovCircle.Visible = false end
 		return
 	end
-	accum = accum + dt
-	local interval = 1 / math.max(rate, 1)
-	if C.tapFire then interval = math.max(interval, C.tapPause) end
-	if accum >= interval then
-		accum = 0
-		acquire()
-		if C.inputFire and hasInputFire() then
-			if clickFire() and w then ammo.left = ammo.left - 1 end
-		else
-			sendShot()
-		end
+	if not (C.aimbot and C.fovCircle) then
+		if fovCircle then fovCircle.Visible = false end
+		return
 	end
+	if not fovCircle then
+		fovCircle = Drawing.new("Circle")
+		fovCircle.Thickness = 1.5
+		fovCircle.NumSides = 64
+		fovCircle.Filled = false
+		fovCircle.Transparency = 0.6
+		fovCircle.Color = Color3.fromRGB(255, 255, 255)
+	end
+	local vp = camera.ViewportSize
+	local deg = C.aimFov
+	local radius = math.tan(math.rad(deg / 2)) / math.tan(math.rad(camera.FieldOfView / 2)) * (vp.Y / 2)
+	fovCircle.Position = Vector2.new(vp.X / 2, vp.Y / 2)
+	fovCircle.Radius = radius
+	fovCircle.Visible = true
 end
-local hasDrawing = type(Drawing) == "table" or type(Drawing) == "userdata"
+
+local function aimbotStep(dt)
+	if not C.aimbot then return end
+	if C.aimHoldKey ~= "" and not aimHeld then return end
+	local target = Aim.current
+	if not target or not camera then return end
+	local aimPos
+	if C.aimPart == "Head" then
+		aimPos = target.head
+	else
+		local hrp = target.char:FindFirstChild("HumanoidRootPart")
+		aimPos = hrp and hrp.Position or target.head
+	end
+	local myPos = camera.CFrame.Position
+	local toTarget = (aimPos - myPos).Unit
+	local look = camera.CFrame.LookVector
+	local dot = look:Dot(toTarget)
+	local fovRad = math.rad(C.aimFov)
+	if dot < math.cos(fovRad / 2) then return end
+	local goal = CFrame.lookAt(myPos, aimPos)
+	local alpha = 1 - math.exp(-dt / math.max(C.aimSmooth, 0.01))
+	camera.CFrame = camera.CFrame:Lerp(goal, alpha)
+end
 local ESP = { entries = {} }
 
 local BONE_PAIRS = {
@@ -490,6 +338,7 @@ local function applyChams(char, color)
 	local ot = C.chamsOutline and 0 or 1
 	if h.OutlineTransparency ~= ot then h.OutlineTransparency = ot end
 end
+
 local function newDraw(class)
 	if not hasDrawing then return nil end
 	local ok, obj = pcall(function() return Drawing.new(class) end)
@@ -501,7 +350,6 @@ end
 local function destroyDraw(obj)
 	if obj then pcall(function() obj:Destroy() end) end
 end
-
 local function ensureEntry(char)
 	local e = ESP.entries[char]
 	if e then return e end
@@ -554,8 +402,12 @@ end
 local function setProp(obj, prop, val)
 	if obj[prop] ~= val then obj[prop] = val end
 end
+
+local espFrameSkip = 0
 local function renderESP()
 	if not hasDrawing or not camera then return end
+	espFrameSkip = espFrameSkip + 1
+	if espFrameSkip % 2 ~= 0 then return end
 	local seen = {}
 	local shown = {}
 	if C.esp then
@@ -612,7 +464,7 @@ local function renderESP()
 						setProp(e.label, "Size", math.floor(12 * C.scale))
 						setProp(e.label, "Position", Vector2.new(sp.X, sp.Y - 24 * C.scale))
 					else e.label.Visible = false end
-					if C.healthText or (C.distance and not C.healthOnly) then
+										if C.healthText or (C.distance and not C.healthOnly) then
 						local hp, shield = healthInfo(char, t.hum)
 						local parts = {}
 						if C.healthText then
@@ -729,8 +581,8 @@ end
 local function tween(inst, props, duration)
 	TweenService:Create(inst, TweenInfo.new(duration or 0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
 end
-local refreshRows
 
+local refreshRows
 local function makeToggle(parent, key)
 	local row = Instance.new("TextButton")
 	row.Size = UDim2.new(1, 0, 0, 38)
@@ -939,6 +791,126 @@ local function makeKeybind(parent, key)
 	return row
 end
 
+local function makeKeybindAny(parent, key)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 38)
+	row.BackgroundTransparency = 1
+	row.Parent = parent
+
+	local lbl = label(row, key.label, 13, TXT_MAIN)
+	lbl.Size = UDim2.new(1, -110, 1, 0)
+	lbl.Position = UDim2.fromOffset(2, 0)
+
+	local chip = Instance.new("TextButton")
+	chip.Size = UDim2.fromOffset(96, 24)
+	chip.Position = UDim2.new(1, -96, 0.5, -12)
+	chip.BackgroundColor3 = Color3.fromRGB(52, 52, 58)
+	chip.BorderSizePixel = 0
+	chip.AutoButtonColor = false
+	chip.Font = FONT
+	chip.TextSize = 11
+	chip.TextColor3 = TXT_MAIN
+	chip.Text = C[key.name] ~= "" and C[key.name] or "none"
+	corner(chip, 6)
+	chip.Parent = row
+
+	local listening = false
+	local connection
+	chip.MouseButton1Click:Connect(function()
+		listening = true
+		chip.Text = "press key/mouse"
+		chip.TextColor3 = ACCENT
+		if connection then connection:Disconnect() end
+		connection = rowConn(UIS.InputBegan:Connect(function(input)
+			if not listening then return end
+			if input.UserInputType == Enum.UserInputType.Keyboard then
+				listening = false
+				C[key.name] = input.KeyCode.Name
+			elseif input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.MouseButton2
+				or input.UserInputType == Enum.UserInputType.MouseButton3 then
+				listening = false
+				C[key.name] = input.UserInputType.Name
+			else
+				return
+			end
+			chip.Text = C[key.name]
+			chip.TextColor3 = TXT_MAIN
+			saveConfig()
+			if connection then connection:Disconnect() end
+		end))
+	end)
+	return row
+end
+local function makeDropdown(parent, key)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 38)
+	row.BackgroundTransparency = 1
+	row.Parent = parent
+
+	local lbl = label(row, key.label, 13, TXT_MAIN)
+	lbl.Size = UDim2.new(1, -130, 1, 0)
+	lbl.Position = UDim2.fromOffset(2, 0)
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(120, 24)
+	btn.Position = UDim2.new(1, -120, 0.5, -12)
+	btn.BackgroundColor3 = Color3.fromRGB(52, 52, 58)
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = false
+	btn.Font = FONT
+	btn.TextSize = 11
+	btn.TextColor3 = TXT_MAIN
+	btn.Text = tostring(C[key.name])
+	corner(btn, 6)
+	btn.Parent = row
+
+	local list = Instance.new("Frame")
+	list.Size = UDim2.fromOffset(120, #key.options * 24)
+	list.Position = UDim2.new(1, -120, 1, 4)
+	list.BackgroundColor3 = Color3.fromRGB(40, 40, 46)
+	list.BorderSizePixel = 0
+	list.Visible = false
+	list.ZIndex = 10
+	corner(list, 6)
+	list.Parent = row
+
+	local layout = Instance.new("UIListLayout")
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = list
+
+	local open = false
+	for i, opt in ipairs(key.options) do
+		local item = Instance.new("TextButton")
+		item.Size = UDim2.new(1, 0, 0, 24)
+		item.BackgroundColor3 = Color3.fromRGB(40, 40, 46)
+		item.BorderSizePixel = 0
+		item.AutoButtonColor = false
+		item.Font = FONT
+		item.TextSize = 11
+		item.TextColor3 = TXT_MAIN
+		item.Text = tostring(opt)
+		item.LayoutOrder = i
+		item.ZIndex = 11
+		item.Parent = list
+		item.MouseEnter:Connect(function() item.BackgroundColor3 = Color3.fromRGB(60, 60, 68) end)
+		item.MouseLeave:Connect(function() item.BackgroundColor3 = Color3.fromRGB(40, 40, 46) end)
+		item.MouseButton1Click:Connect(function()
+			C[key.name] = opt
+			btn.Text = tostring(opt)
+			list.Visible = false
+			open = false
+			saveConfig()
+		end)
+	end
+
+	btn.MouseButton1Click:Connect(function()
+		open = not open
+		list.Visible = open
+	end)
+	return row
+end
+
 local function makeSection(parent, text)
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, 0, 0, 26)
@@ -969,9 +941,6 @@ local TABS = {
 		list[#list + 1] = { kind = "toggle", name = "nameTag", label = "Name" }
 		list[#list + 1] = { kind = "toggle", name = "healthText", label = "Health + shield text" }
 		list[#list + 1] = { kind = "toggle", name = "distance", label = "Distance" }
-		list[#list + 1] = { kind = "toggle", name = "headDot", label = "Head marker" }
-		list[#list + 1] = { kind = "toggle", name = "hpBar", label = "Health bar" }
-		list[#list + 1] = { kind = "toggle", name = "healthOnly", label = "Minimal (hp only)" }
 		list[#list + 1] = { kind = "section", label = "Chams" }
 		list[#list + 1] = { kind = "toggle", name = "chams", label = "Chams (colored model)" }
 		list[#list + 1] = { kind = "toggle", name = "chamsOutline", label = "Outline" }
@@ -983,22 +952,16 @@ local TABS = {
 		list[#list + 1] = { kind = "section", label = "Filters" }
 		list[#list + 1] = { kind = "toggle", name = "espTeam", label = "Show teammates" }
 		list[#list + 1] = { kind = "toggle", name = "espDummies", label = "Show dummies" }
+		list[#list + 1] = { kind = "toggle", name = "teamCheck", label = "Ignore teammates" }
 	end },
 	{ id = "combat", glyph = "C", title = "Combat", build = function(list)
-		list[#list + 1] = { kind = "status" }
-		list[#list + 1] = { kind = "section", label = "Rage" }
-		list[#list + 1] = { kind = "toggle", name = "silent", label = "Silent aim (any angle)" }
-		list[#list + 1] = { kind = "toggle", name = "autofire", label = "Auto shoot" }
-		list[#list + 1] = { kind = "toggle", name = "inputFire", label = "Fire via mouse input" }
-		list[#list + 1] = { kind = "toggle", name = "tapFire", label = "Tap fire (reset bloom)" }
-		list[#list + 1] = { kind = "slider", name = "tapPause", label = "Tap pause", min = 0.15, max = 1, step = 0.01, format = function(v) return string.format("%.2fs", v) end }
-		list[#list + 1] = { kind = "toggle", name = "wallbang", label = "Through walls" }
-		list[#list + 1] = { kind = "toggle", name = "teamCheck", label = "Ignore teammates" }
-		list[#list + 1] = { kind = "slider", name = "range", label = "Range", min = 30, max = 600, step = 10, format = function(v) return math.floor(v) .. " st" end }
-		list[#list + 1] = { kind = "slider", name = "minGap", label = "Fire gap mult", min = 1, max = 3, step = 0.05, format = function(v) return string.format("%.2fx", v) end }
-		list[#list + 1] = { kind = "slider", name = "lead", label = "Velocity lead", min = 0, max = 0.2, step = 0.01, format = function(v) return string.format("%.2fs", v) end }
-		list[#list + 1] = { kind = "section", label = "Debug" }
-		list[#list + 1] = { kind = "toggle", name = "debug", label = "Console log" }
+		list[#list + 1] = { kind = "section", label = "Aimbot" }
+		list[#list + 1] = { kind = "toggle", name = "aimbot", label = "Aimbot (camera)" }
+		list[#list + 1] = { kind = "toggle", name = "fovCircle", label = "FOV circle" }
+		list[#list + 1] = { kind = "slider", name = "aimFov", label = "Aimbot FOV", min = 10, max = 180, step = 5, format = function(v) return math.floor(v) .. " deg" end }
+		list[#list + 1] = { kind = "slider", name = "aimSmooth", label = "Aim smooth", min = 0.05, max = 1, step = 0.05, format = function(v) return string.format("%.2f", v) end }
+		list[#list + 1] = { kind = "dropdown", name = "aimPart", label = "Aim part", options = { "Head", "Body" } }
+		list[#list + 1] = { kind = "keybindAny", name = "aimHoldKey", label = "Aimbot hold key" }
 	end },
 	{ id = "cfg", glyph = "S", title = "Config", build = function(list)
 		list[#list + 1] = { kind = "section", label = "Session" }
@@ -1010,8 +973,6 @@ local TABS = {
 			if refreshRows then refreshRows() end
 		end }
 		list[#list + 1] = { kind = "button", label = "Unload", onClick = function() unload() end }
-		list[#list + 1] = { kind = "section", label = "Info" }
-		list[#list + 1] = { kind = "button", label = "ESP reads only - rage rewrites Fire", onClick = function() end }
 	end },
 }
 local function clearChildren(frame)
@@ -1041,6 +1002,8 @@ local function buildTab(tabId)
 		elseif row.kind == "toggle" then makeToggle(ui.content, row)
 		elseif row.kind == "slider" then makeSlider(ui.content, row)
 		elseif row.kind == "keybind" then makeKeybind(ui.content, row)
+		elseif row.kind == "keybindAny" then makeKeybindAny(ui.content, row)
+		elseif row.kind == "dropdown" then makeDropdown(ui.content, row)
 		elseif row.kind == "button" then makeButton(ui.content, row)
 		end
 	end
@@ -1179,8 +1142,7 @@ local function buildUI()
 		ui.tabs[tab.id] = { bg = item, label = text, icon = icon }
 		item.MouseButton1Click:Connect(function() switchTab(tab.id) end)
 	end
-
-	local content = Instance.new("ScrollingFrame")
+		local content = Instance.new("ScrollingFrame")
 	content.Size = UDim2.new(1, -math.floor(140 * scale), 1, 0)
 	content.Position = UDim2.new(0, math.floor(140 * scale), 0, 0)
 	content.BackgroundTransparency = 1
@@ -1242,23 +1204,36 @@ local function buildUI()
 
 	switchTab("visual")
 end
-
 local connections = {}
 local function track(conn)
 	connections[#connections + 1] = conn
 	return conn
 end
 
+track(UIS.InputBegan:Connect(function(input, gpe)
+	if gpe then return end
+	if C.aimHoldKey ~= "" and keyMatches(input, C.aimHoldKey) then
+		aimHeld = true
+	end
+end))
+
+track(UIS.InputEnded:Connect(function(input)
+	if C.aimHoldKey ~= "" and keyMatches(input, C.aimHoldKey) then
+		aimHeld = false
+	end
+end))
+
 function unload()
 	if not state.loaded then return end
 	state.loaded = false
 	C.esp = false
-	C.silent = false
-	C.autofire = false
+	C.aimbot = false
 	renderESP()
+	drawFovCircle()
 	for char in pairs(ESP.entries) do releaseEntry(char) end
 	for char in pairs(CHAMS) do clearChams(char) end
 	if chamsFolder then pcall(function() chamsFolder:Destroy() end) end
+	if fovCircle then pcall(function() fovCircle:Destroy() end) end
 	for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
 	if gui then pcall(function() gui:Destroy() end) end
 end
@@ -1271,21 +1246,11 @@ local function hookKeybinds()
 			return
 		end
 		if input.KeyCode.Name == C.unloadKey then unload() return end
-		if input.KeyCode == Enum.KeyCode.Insert and not gpe then
-			C.esp = not C.esp
-			if refreshRows then refreshRows() end
-		end
 	end))
 end
 
 local frames = 0
 local fpsClock = 0
-local dbgClock = 0
-
-local function statusLine()
-	return string.format("hook=%s  aim=%s  targets=%d  seen=%d  rewrote=%d",
-		hookMode, Aim.ok and "on" or "off", stats.targets, stats.seen, stats.rewrote)
-end
 
 track(RunService.RenderStepped:Connect(function(dt)
 	if not state.loaded then return end
@@ -1298,23 +1263,13 @@ track(RunService.RenderStepped:Connect(function(dt)
 		frames = 0
 		fpsClock = 0
 		if ui.foot then ui.foot.Text = string.format("%d fps - %.1f ms", state.fps, dt * 1000) end
-		if ui.status then ui.status.Text = statusLine() end
 	end
+	if C.aimbot then pcall(acquire) end
 	pcall(renderESP)
+	pcall(drawFovCircle)
+	pcall(aimbotStep, dt)
 end))
 
-track(RunService.Heartbeat:Connect(function(dt)
-	if not state.loaded then return end
-	pcall(autofireStep, dt)
-	if not C.debug then return end
-	dbgClock = dbgClock + dt
-	if dbgClock >= 2 then
-		dbgClock = 0
-		print(string.format("[xdayoungx] %s - rage=%s esp=%s", statusLine(), tostring(C.silent), tostring(C.esp)))
-	end
-end))
-
-pcall(installHook)
 pcall(buildUI)
 pcall(hookKeybinds)
-print(string.format("[xdayoungx] merged ready | hook=%s | drawing=%s", hookMode, hasDrawing and "on" or "off"))
+print(string.format("[xdayoungx] ready | drawing=%s", hasDrawing and "on" or "off"))
