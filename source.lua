@@ -32,7 +32,7 @@ local C = {
 	teamCheck = false,
 	range = 400,
 	aimbot = false,
-	aimFov = 120,
+	aimFov = 60,
 	aimSmooth = 0.35,
 	aimPart = "Head",
 	aimHoldKey = "MouseButton2",
@@ -169,12 +169,10 @@ local aimHeld = false
 
 local function keyMatches(input, keyName)
 	if keyName == "" then return true end
+	if input.KeyCode and input.KeyCode.Name == keyName then return true end
 	if input.UserInputType == Enum.UserInputType.MouseButton1 and keyName == "MouseButton1" then return true end
 	if input.UserInputType == Enum.UserInputType.MouseButton2 and keyName == "MouseButton2" then return true end
 	if input.UserInputType == Enum.UserInputType.MouseButton3 and keyName == "MouseButton3" then return true end
-	if input.UserInputType == Enum.UserInputType.Keyboard then
-		return input.KeyCode.Name == keyName
-	end
 	return false
 end
 local function visible(origin, target, char)
@@ -249,7 +247,7 @@ local function drawFovCircle()
 	if not fovCircle then
 		fovCircle = Drawing.new("Circle")
 		fovCircle.Thickness = 1.5
-		fovCircle.NumSides = 64
+		fovCircle.NumSides = 32
 		fovCircle.Filled = false
 		fovCircle.Transparency = 0.6
 		fovCircle.Color = Color3.fromRGB(255, 255, 255)
@@ -823,14 +821,13 @@ local function makeKeybindAny(parent, key)
 		if connection then connection:Disconnect() end
 		connection = rowConn(UIS.InputBegan:Connect(function(input)
 			if not listening then return end
-			if input.UserInputType == Enum.UserInputType.Keyboard then
-				listening = false
-				C[key.name] = input.KeyCode.Name
-			elseif input.UserInputType == Enum.UserInputType.MouseButton1
+			if input.UserInputType == Enum.UserInputType.Keyboard
+				or input.UserInputType == Enum.UserInputType.MouseButton1
 				or input.UserInputType == Enum.UserInputType.MouseButton2
-				or input.UserInputType == Enum.UserInputType.MouseButton3 then
+				or input.UserInputType == Enum.UserInputType.MouseButton3
+				or (input.KeyCode and input.KeyCode.Name:find("MouseButton")) then
 				listening = false
-				C[key.name] = input.UserInputType.Name
+				C[key.name] = input.KeyCode and input.KeyCode.Name or input.UserInputType.Name
 			else
 				return
 			end
@@ -958,7 +955,7 @@ local TABS = {
 		list[#list + 1] = { kind = "section", label = "Aimbot" }
 		list[#list + 1] = { kind = "toggle", name = "aimbot", label = "Aimbot (camera)" }
 		list[#list + 1] = { kind = "toggle", name = "fovCircle", label = "FOV circle" }
-		list[#list + 1] = { kind = "slider", name = "aimFov", label = "Aimbot FOV", min = 10, max = 180, step = 5, format = function(v) return math.floor(v) .. " deg" end }
+		list[#list + 1] = { kind = "slider", name = "aimFov", label = "Aimbot FOV", min = 0, max = 120, step = 5, format = function(v) return math.floor(v) .. " deg" end }
 		list[#list + 1] = { kind = "slider", name = "aimSmooth", label = "Aim smooth", min = 0.05, max = 1, step = 0.05, format = function(v) return string.format("%.2f", v) end }
 		list[#list + 1] = { kind = "dropdown", name = "aimPart", label = "Aim part", options = { "Head", "Body" } }
 		list[#list + 1] = { kind = "keybindAny", name = "aimHoldKey", label = "Aimbot hold key" }
